@@ -1,5 +1,7 @@
 # @nightmarket/sanwei
 
+[![npm](https://img.shields.io/npm/v/@nightmarket/sanwei)](https://www.npmjs.com/package/@nightmarket/sanwei)
+
 Three.js / WebGPU scene engine — per-canvas apps, managers, postprocessing, input, and optional debug tooling via [@nightmarket/tiao](https://www.npmjs.com/package/@nightmarket/tiao).
 
 ## Install
@@ -130,6 +132,10 @@ const dispose = Debug.setup(({ pane }) => {
 This package ships TypeScript source and is meant to be consumed by a bundler (Vite, Next.js with `transpilePackages`, etc.).
 
 ## Publish
+
+Bump `version` in `package.json` and push to `main`. The [Publish workflow](.github/workflows/publish.yml) type-checks, then publishes that version to npm through trusted publishing, so no npm token is stored. It skips versions already on npm, and can also be run by hand from the Actions tab.
+
+To publish from a local machine instead:
 
 ```sh
 pnpm install
