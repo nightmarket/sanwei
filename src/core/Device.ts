@@ -1,4 +1,4 @@
-import { getGPUTier, type TierResult } from "detect-gpu";
+import type { TierResult } from "detect-gpu";
 import { isTouchDevice } from "../util/responsive";
 
 export type GpuTier = 0 | 1 | 2 | 3;
@@ -39,7 +39,7 @@ function qualityFor(tier: GpuTier, isMobile: boolean): QualityPreset {
       return { dpr: 1, postScale: 0.5, antialias: false, effects: !isMobile };
     case 2:
     case 3:
-      return { dpr: isMobile ? 1 : dprCap, postScale: 0.5, antialias: true, effects: true };
+      return { dpr: isMobile ? 1 : dprCap, postScale: 0.5, antialias: !isMobile, effects: true };
     default: {
       const _exhaustive: never = tier;
       throw new Error(`Unhandled GPU tier: ${_exhaustive}`);
@@ -65,10 +65,27 @@ class DeviceClass {
 
   private async detect() {
     this.isMobile = isTouchDevice();
-    this.gpuInfo = await Promise.race([
-      getGPUTier({ override: { loadBenchmarks } }),
-      new Promise<null>((resolve) => setTimeout(() => resolve(null), DETECT_TIMEOUT_MS)),
-    ]);
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    // Reuse a caller-managed context so we can explicitly release it (prevents WebGL slot leaks on iOS).
+    const probeCanvas = typeof document !== "undefined" ? document.createElement("canvas") : null;
+    const glContext =
+      probeCanvas?.getContext("webgl2", { failIfMajorPerformanceCaveat: false }) ??
+      probeCanvas?.getContext("webgl", { failIfMajorPerformanceCaveat: false }) ??
+      undefined;
+    try {
+      const { getGPUTier } = await import("detect-gpu");
+      this.gpuInfo = await Promise.race([
+        getGPUTier({ glContext, override: { loadBenchmarks } }),
+        new Promise<null>((resolve) => {
+          timer = setTimeout(() => resolve(null), DETECT_TIMEOUT_MS);
+        }),
+      ]);
+    } catch {
+      this.gpuInfo = null;
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+      glContext?.getExtension("WEBGL_lose_context")?.loseContext();
+    }
     this.tier = clampTier(this.gpuInfo?.tier);
     this.quality = qualityFor(this.tier, this.isMobile);
     this.pixelRatio = this.quality.dpr;

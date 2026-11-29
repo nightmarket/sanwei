@@ -91,7 +91,10 @@ type Subscriber = {
   dropped: number | null;
   active: boolean;
   failed: boolean;
-  samples: number[];
+  samples: Float64Array;
+  sampleHead: number;
+  sampleCount: number;
+  sampleSum: number;
 };
 
 export type FrameLoopEntry = { label: string; order: number; fps: FrameRate | null; ms: number };
@@ -100,8 +103,6 @@ function parseRate(fps: FrameRate | null) {
   if (typeof fps === "string") return { interval: 0, everyNth: Math.max(1, Math.round(100 / Number.parseFloat(fps))) };
   return { interval: fps ? 1000 / fps : 0, everyNth: 1 };
 }
-
-const average = (samples: number[]) => (samples.length ? samples.reduce((sum, ms) => sum + ms, 0) / samples.length : 0);
 
 /** How far a delta may land from a whole number of refreshes and still span exactly that many. */
 const tolerance = (interval: number) => Math.min(JITTER_MS, interval / 4);
@@ -116,7 +117,8 @@ class RefreshClock {
   /** Ms loop time owes wall time (+) or is ahead by (-), within ±`interval`. */
   debt = 0;
   /** Recent deltas in a row that fit no whole number of refreshes. */
-  private misfits: number[] = [];
+  private misfits = new Float64Array(RESEED_FRAMES);
+  private misfitCount = 0;
 
   /** `raw`: clamped ms since the last frame, 0 after a reset. Returns the ms the loop advances. */
   advance(raw: number) {
@@ -137,24 +139,33 @@ class RefreshClock {
   }
 
   reset() {
-    this.misfits.length = 0;
+    this.misfitCount = 0;
   }
 
   private learn(raw: number) {
     const n = Math.round(raw / this.interval);
     if (n >= 1 && Math.abs(raw - n * this.interval) <= tolerance(this.interval)) {
-      this.misfits.length = 0;
+      this.misfitCount = 0;
       if (n === 1) this.interval = lerp(this.interval, raw, INTERVAL_LERP);
       return;
     }
-    this.misfits.push(raw);
-    if (this.misfits.length < RESEED_FRAMES) return;
-    const mean = average(this.misfits);
-    if (this.misfits.every((ms) => Math.abs(ms - mean) <= tolerance(mean))) {
-      this.interval = mean;
-      this.debt = 0;
-      this.misfits.length = 0;
-    } else this.misfits.shift();
+    if (this.misfitCount < RESEED_FRAMES) {
+      this.misfits[this.misfitCount++] = raw;
+      if (this.misfitCount < RESEED_FRAMES) return;
+    } else {
+      for (let i = 1; i < RESEED_FRAMES; i++) this.misfits[i - 1] = this.misfits[i]!;
+      this.misfits[RESEED_FRAMES - 1] = raw;
+    }
+    let sum = 0;
+    for (let i = 0; i < RESEED_FRAMES; i++) sum += this.misfits[i]!;
+    const mean = sum / RESEED_FRAMES;
+    const tol = tolerance(mean);
+    for (let i = 0; i < RESEED_FRAMES; i++) {
+      if (Math.abs(this.misfits[i]! - mean) > tol) return;
+    }
+    this.interval = mean;
+    this.debt = 0;
+    this.misfitCount = 0;
   }
 }
 
@@ -206,7 +217,10 @@ class RAFBase {
       dropped: null,
       active: true,
       failed: false,
-      samples: [],
+      samples: new Float64Array(SAMPLE_WINDOW),
+      sampleHead: 0,
+      sampleCount: 0,
+      sampleSum: 0,
     };
     // A fresh array, so a frame already iterating the old one isn't disturbed. The sort is stable,
     // so equal orders keep subscription order.
@@ -241,7 +255,12 @@ class RAFBase {
   /** Average cost of each callback over the last `SAMPLE_WINDOW` frames, in run order (0 ms unless
    * `profiling`). */
   inspect = (): FrameLoopEntry[] =>
-    this.subscribers.map(({ label, order, fps, samples }) => ({ label, order, fps, ms: average(samples) }));
+    this.subscribers.map(({ label, order, fps, sampleCount, sampleSum }) => ({
+      label,
+      order,
+      fps,
+      ms: sampleCount > 0 ? sampleSum / sampleCount : 0,
+    }));
 
   /** `timestamp` is the frame's vsync-aligned start time. Reading `performance.now()` here instead
    * would pick up the callback's scheduling jitter, and every delta-scaled step would stutter. */
@@ -298,8 +317,15 @@ class RAFBase {
       subscriber.failed = true;
     }
     if (!this.profiling) return;
-    subscriber.samples.push(performance.now() - start);
-    if (subscriber.samples.length > SAMPLE_WINDOW) subscriber.samples.shift();
+    const ms = performance.now() - start;
+    if (subscriber.sampleCount < SAMPLE_WINDOW) {
+      subscriber.samples[subscriber.sampleCount++] = ms;
+      subscriber.sampleSum += ms;
+    } else {
+      subscriber.sampleSum += ms - subscriber.samples[subscriber.sampleHead]!;
+      subscriber.samples[subscriber.sampleHead] = ms;
+      subscriber.sampleHead = (subscriber.sampleHead + 1) % SAMPLE_WINDOW;
+    }
   }
 
   private resetClock = () => {

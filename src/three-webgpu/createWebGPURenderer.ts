@@ -18,7 +18,9 @@ function uploadImagesAsDisplayP3(queue: GPUQueue) {
   queue.copyExternalImageToTexture = (source, destination, size) =>
     copy(
       source,
-      destination.texture.format.endsWith("-srgb") ? { ...destination, colorSpace: DisplayP3ColorSpace } : destination,
+      destination.colorSpace !== DisplayP3ColorSpace && destination.texture.format.endsWith("-srgb")
+        ? { ...destination, colorSpace: DisplayP3ColorSpace }
+        : destination,
       size
     );
 }
@@ -61,9 +63,13 @@ function tagCanvasColorSpace(
     const context = canvas.getContext("webgpu");
     if (!context) return null;
     const configure = context.configure.bind(context);
-    context.configure = (configuration) => configure({ ...configuration, colorSpace: outputColorSpace });
+    let lastConfig: GPUCanvasConfiguration | null = null;
+    context.configure = (configuration) => {
+      lastConfig = configuration;
+      return configure({ ...configuration, colorSpace: outputColorSpace });
+    };
     return () => {
-      const configuration = context.getConfiguration();
+      const configuration = lastConfig ?? context.getConfiguration?.();
       if (configuration) context.configure(configuration);
     };
   }
@@ -100,14 +106,14 @@ function drawThroughSrgbView(renderer: WebGPURenderer, canvas: HTMLCanvasElement
   const configure = context.configure.bind(context);
   context.configure = (configuration) => configure({ ...configuration, format, viewFormats: [view] });
   const getCurrentTexture = context.getCurrentTexture.bind(context);
-  let current: GPUTexture | null = null;
+  const defaultViewDescriptor: GPUTextureViewDescriptor = { format: view };
+  const nativeCreateView = GPUTexture.prototype.createView;
+  const createSrgbView = function (this: GPUTexture, descriptor?: GPUTextureViewDescriptor) {
+    return nativeCreateView.call(this, descriptor ? { ...descriptor, format: view } : defaultViewDescriptor);
+  };
   context.getCurrentTexture = () => {
     const texture = getCurrentTexture();
-    if (texture !== current) {
-      current = texture;
-      const createView = texture.createView.bind(texture);
-      texture.createView = (descriptor) => createView({ format: view, ...descriptor });
-    }
+    if (texture.createView !== createSrgbView) texture.createView = createSrgbView;
     return texture;
   };
   return true;
@@ -148,7 +154,10 @@ export function hasGpuRendererSupport() {
   if (typeof navigator === "undefined") return false;
   if (navigator.gpu) return true;
   try {
-    return Boolean(document.createElement("canvas").getContext("webgl2"));
+    const gl = document.createElement("canvas").getContext("webgl2");
+    if (!gl) return false;
+    gl.getExtension("WEBGL_lose_context")?.loseContext();
+    return true;
   } catch {
     return false;
   }

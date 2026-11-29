@@ -129,9 +129,14 @@ export class SanweiApp {
   private hasSize = false;
   /** An observed resize waiting for the next tick (`queueResize`). */
   private resizePending = false;
+  private observedWidth: number | undefined = undefined;
+  private observedHeight: number | undefined = undefined;
   private resizeObserver: ResizeObserver | null = null;
   private intersectionObserver: IntersectionObserver | null = null;
   private cachedRect: DOMRect | null = null;
+  private rectDirty = true;
+  private viewportWidth = 0;
+  private viewportHeight = 0;
   private adaptiveOptions: SanweiAppOptions["adaptivePixelRatio"];
   private adaptivePixelRatio: AdaptivePixelRatio | null = null;
   private readyResolve!: () => void;
@@ -163,9 +168,11 @@ export class SanweiApp {
     return this.rendererManager.renderer;
   }
 
-  /** Render a scene with this app's renderer. */
+  /** Render a scene with this app's renderer. Stops WebGPURenderer's private rAF loop if this app is paused,
+   * since `renderer.render()` unconditionally calls `_animation.start()` in Three r187. */
   render(scene: any, camera: any) {
     this.rendererManager.render(scene, camera);
+    if (!this.ticking) this.renderer._animation?.stop();
   }
 
   /** True between `start()` and `stop()`. Independent of visibility gating. */
@@ -202,7 +209,6 @@ export class SanweiApp {
     }
     this.attachVisibility();
     this.attachRectListeners();
-    this.refreshRect();
 
     this.readyResolve();
   }
@@ -253,14 +259,20 @@ export class SanweiApp {
     if (this.resizePending) this.handleResize();
     if (!this.hasSize) return;
     this.updatePointer();
-    this.scenes.render();
     this.cameras.update();
+    this.scenes.render();
   };
 
   handleResize = () => {
     this.resizePending = false;
-    this.hasSize = this.rendererManager.resize();
-    this.refreshRect();
+    this.viewportWidth = window.innerWidth;
+    this.viewportHeight = window.innerHeight;
+    const width = this.observedWidth;
+    const height = this.observedHeight;
+    this.observedWidth = undefined;
+    this.observedHeight = undefined;
+    this.hasSize = this.rendererManager.resize(width, height);
+    this.rectDirty = true;
     if (!this.hasSize) return;
     // Cameras first: scenes size their passes and bounds from the camera's new aspect.
     this.cameras.resize();
@@ -270,7 +282,12 @@ export class SanweiApp {
   /** Resizing clears the canvas, and resize observers run after this frame's render, so a resize applied
    * there would paint the canvas blank. While the loop ticks, it waits for the next tick to resize and
    * redraw in one go; the old frame shows stretched meanwhile. */
-  private queueResize = () => {
+  private queueResize = (entries?: ResizeObserverEntry[]) => {
+    const rect = entries?.[0]?.contentRect;
+    if (rect && rect.width > 0 && rect.height > 0) {
+      this.observedWidth = Math.round(rect.width);
+      this.observedHeight = Math.round(rect.height);
+    }
     if (this.ticking) this.resizePending = true;
     else this.handleResize();
   };
@@ -317,28 +334,46 @@ export class SanweiApp {
 
   private attachRectListeners() {
     if (this.rectMode !== "static") return;
-    window.addEventListener("scroll", this.refreshRect, { capture: true, passive: true });
-    window.visualViewport?.addEventListener("resize", this.refreshRect);
-    window.visualViewport?.addEventListener("scroll", this.refreshRect);
+    window.addEventListener("scroll", this.markRectDirty, { capture: true, passive: true });
+    window.visualViewport?.addEventListener("resize", this.markViewportDirty, { passive: true });
+    window.visualViewport?.addEventListener("scroll", this.markRectDirty, { passive: true });
   }
 
-  private refreshRect = () => {
-    this.cachedRect = this.canvas.getBoundingClientRect();
+  private markRectDirty = () => {
+    this.rectDirty = true;
+  };
+
+  private markViewportDirty = () => {
+    this.viewportWidth = window.innerWidth;
+    this.viewportHeight = window.innerHeight;
+    this.rectDirty = true;
   };
 
   /**
    * Map the window-level mouse NDC into this canvas's local NDC. Reads the
-   * live rect so canvases inside animating layouts stay accurate.
+   * live rect when `rectMode === "live"`, or lazily refreshes on demand when `static`.
    */
   private updatePointer() {
-    const rect = this.rectMode === "static" ? this.cachedRect : this.canvas.getBoundingClientRect();
+    if (!Mouse.hasMoved) return;
+    let rect: DOMRect | null;
+    if (this.rectMode === "static") {
+      if (this.rectDirty) {
+        this.cachedRect = this.canvas.getBoundingClientRect();
+        this.rectDirty = false;
+      }
+      rect = this.cachedRect;
+    } else {
+      rect = this.canvas.getBoundingClientRect();
+    }
     if (!rect || rect.width === 0 || rect.height === 0) {
       this.pointer.isOver = false;
       return;
     }
 
-    const clientX = ((Mouse.position.x + 1) / 2) * window.innerWidth;
-    const clientY = ((1 - Mouse.position.y) / 2) * window.innerHeight;
+    const vw = this.viewportWidth || window.innerWidth;
+    const vh = this.viewportHeight || window.innerHeight;
+    const clientX = ((Mouse.position.x + 1) / 2) * vw;
+    const clientY = ((1 - Mouse.position.y) / 2) * vh;
 
     this.pointer.ndc.x = ((clientX - rect.left) / rect.width) * 2 - 1;
     this.pointer.ndc.y = -(((clientY - rect.top) / rect.height) * 2 - 1);
@@ -354,9 +389,9 @@ export class SanweiApp {
     this.intersectionObserver = null;
     document.removeEventListener("visibilitychange", this.onVisibilityChange);
     if (this.rectMode === "static") {
-      window.removeEventListener("scroll", this.refreshRect, { capture: true });
-      window.visualViewport?.removeEventListener("resize", this.refreshRect);
-      window.visualViewport?.removeEventListener("scroll", this.refreshRect);
+      window.removeEventListener("scroll", this.markRectDirty, { capture: true });
+      window.visualViewport?.removeEventListener("resize", this.markViewportDirty);
+      window.visualViewport?.removeEventListener("scroll", this.markRectDirty);
     }
     this.scenes.destroy();
     this.cameras.destroy();

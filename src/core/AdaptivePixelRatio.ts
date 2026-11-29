@@ -14,12 +14,16 @@ const STARTUP_COOLDOWN_S = 3;
 const CHANGE_COOLDOWN_S = 1;
 /** Seconds of on-time calls before trying the next ratio up. */
 const SETTLE_S = 3;
-/** A ratio that dropped frames isn't tried again for this long. */
+/** A ratio that dropped frames isn't tried again for this long, doubling on repeat failures up to the cap. */
 const RETRY_S = 20;
+const MAX_RETRY_S = 160;
+const ADAPTING_MODE: Mode = { kind: "adapting" };
 
 /** `sliding`: stepping down since `from`, after a window with `late` late calls. `holding`: a slide reached
  * `min` without halving the late calls, so `from` was put back. */
 type Mode = { kind: "adapting" } | { kind: "sliding"; from: number; late: number } | { kind: "holding" };
+
+const ratioKey = (ratio: number) => Math.round(ratio / STEP);
 
 /**
  * Dynamic resolution: steps a canvas's pixel ratio between `min` and `max` to hold the display's refresh
@@ -31,9 +35,9 @@ type Mode = { kind: "adapting" } | { kind: "sliding"; from: number; late: number
  */
 export class AdaptivePixelRatio {
   ratio: number;
-  private mode: Mode = { kind: "adapting" };
+  private mode: Mode = ADAPTING_MODE;
   private cooldown = STARTUP_COOLDOWN_S;
-  private failures = new Map<number, number>();
+  private failures = new Map<number, { failedAt: number; attempts: number }>();
   private calls = 0;
   private late = 0;
   private seconds = 0;
@@ -64,11 +68,12 @@ export class AdaptivePixelRatio {
     const seconds = this.seconds;
     this.restartWindow();
     if (late <= SLOW) {
-      this.mode = { kind: "adapting" };
+      if (this.mode.kind !== "adapting") this.mode = ADAPTING_MODE;
       this.settled = late <= ON_TIME ? this.settled + seconds : 0;
       const next = Math.min(this.max, this.ratio + STEP);
-      const failedAt = this.failures.get(next);
-      const retry = failedAt === undefined || this.time - failedAt > RETRY_S;
+      const failure = this.failures.get(ratioKey(next));
+      const retryAfter = failure ? Math.min(MAX_RETRY_S, RETRY_S * 2 ** (failure.attempts - 1)) : 0;
+      const retry = !failure || this.time - failure.failedAt > retryAfter;
       return this.settled > SETTLE_S && next > this.ratio && retry && this.change(next);
     }
     this.settled = 0;
@@ -97,15 +102,17 @@ export class AdaptivePixelRatio {
   }
 
   /** The loop stopped (or the tab hid): the frames around it say nothing about load. A hold carries over,
-   * ending at the first window that doesn't drop. */
+   * ending at the first window that doesn't drop. Preserves any longer startup cooldown still remaining. */
   pause() {
     this.restartWindow();
-    this.cooldown = CHANGE_COOLDOWN_S;
+    this.cooldown = Math.max(this.cooldown, CHANGE_COOLDOWN_S);
     this.settled = 0;
   }
 
   private stepDown() {
-    this.failures.set(this.ratio, this.time);
+    const key = ratioKey(this.ratio);
+    const prev = this.failures.get(key);
+    this.failures.set(key, { failedAt: this.time, attempts: (prev?.attempts ?? 0) + 1 });
     return this.change(Math.max(this.min, this.ratio - STEP));
   }
 

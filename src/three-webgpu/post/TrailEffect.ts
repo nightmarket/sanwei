@@ -191,6 +191,7 @@ export class TrailEffect {
     const { renderer } = this;
     this.uFrames.value = frames;
 
+    const previous = renderer.getRenderTarget();
     const autoClear = renderer.autoClear;
     renderer.autoClear = true;
     renderer.setRenderTarget(this.currentFrame);
@@ -204,15 +205,18 @@ export class TrailEffect {
       layer.quad.render(renderer);
     }
     renderer.autoClear = autoClear;
+    renderer.setRenderTarget(previous);
     const { width, height } = this.currentFrame;
     for (let i = 0; i < this.activeLayers; i++) {
       const layer = this.layers[i];
       if (!layer) continue;
-      [layer.old, layer.comp] = [layer.comp, layer.old];
+      const old = layer.old;
+      layer.old = layer.comp;
+      layer.comp = old;
       // The history this composite read, still at the size before a resize, is now the scratch target.
       if (layer.comp.width !== width || layer.comp.height !== height) layer.comp.setSize(width, height);
+      layer.history.value = layer.old.texture;
     }
-    for (const layer of this.layers) layer.history.value = layer.old.texture;
   }
 
   renderToScreen() {

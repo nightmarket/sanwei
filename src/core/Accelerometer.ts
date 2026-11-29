@@ -42,16 +42,25 @@ class AccelerometerClass {
 
   private startOrientationListener = () => {
     if (this.isListeningToOrientation || !this.supportsOrientation()) return;
-    window.addEventListener("deviceorientation", this.handleOrientation);
-    window.addEventListener("orientationchange", this.resetOrientationBaseline);
+    window.addEventListener("deviceorientation", this.handleOrientation, { passive: true });
+    window.addEventListener("orientationchange", this.resetOrientationBaseline, { passive: true });
+    document.addEventListener("visibilitychange", this.handleVisibility);
     this.isListeningToOrientation = true;
+  };
+
+  private handleVisibility = () => {
+    if (document.hidden) {
+      window.removeEventListener("deviceorientation", this.handleOrientation);
+    } else if (this.isListeningToOrientation) {
+      window.addEventListener("deviceorientation", this.handleOrientation, { passive: true });
+    }
   };
 
   /** iOS only asks from a user activation, which a touch's `pointerdown` isn't; a tap's `touchend` is. */
   private addPermissionListeners = () => {
     this.permissionEvents = ["touchend", "click"];
     for (const eventName of this.permissionEvents) {
-      window.addEventListener(eventName, this.requestPermission);
+      window.addEventListener(eventName, this.requestPermission, { passive: true });
     }
   };
 
@@ -100,6 +109,7 @@ class AccelerometerClass {
     if (this.isListeningToOrientation) {
       window.removeEventListener("deviceorientation", this.handleOrientation);
       window.removeEventListener("orientationchange", this.resetOrientationBaseline);
+      document.removeEventListener("visibilitychange", this.handleVisibility);
     }
     this.isListeningToOrientation = false;
     this.orientationBaseline = null;

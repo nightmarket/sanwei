@@ -1,6 +1,6 @@
 {
   "name": "@nightmarket/sanwei",
-  "version": "0.9.14",
+  "version": "0.9.15",
   "description": "Three.js / WebGPU scene engine — managers, postprocessing, and debug tooling.",
   "keywords": [
     "three",
@@ -65,8 +65,7 @@
     "publish:package": "pnpm run check-types && pnpm publish --access public"
   },
   "dependencies": {
-    "detect-gpu": "^5.0.70",
-    "normalize-wheel-es": "^1.2.0"
+    "detect-gpu": "^5.0.70"
   },
   "peerDependencies": {
     "@nightmarket/tiao": ">=0.7.0",

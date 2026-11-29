@@ -1,4 +1,4 @@
-import { PerspectiveCamera, Vector3 } from "three";
+import type { PerspectiveCamera } from "three";
 import { type CameraConfig, CameraController } from "./CameraController";
 import type { DebugContext } from "./debugHelpers";
 import type { AppUniformsShape } from "./globalUniformsAdapter";
@@ -30,6 +30,10 @@ export class CameraManager {
   constructor(private host: CameraManagerHost) {}
 
   async initDebug({ debug, pane }: DebugContext) {
+    const [{ PerspectiveCamera }, { Vector3 }] = await Promise.all([
+      import("three/src/cameras/PerspectiveCamera.js"),
+      import("three/src/math/Vector3.js"),
+    ]);
     const debugCamera = new PerspectiveCamera(80, 1, 0.001, 1000);
     debugCamera.position.set(0, 0, 40);
     this.debugCamera = debugCamera;

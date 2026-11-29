@@ -36,46 +36,68 @@ const _axis = new Vector3();
 /** The deepest overlap `overlap2D` found: its depth and unit normal from the first hull toward the second. */
 const _contact = { depth: 0, nx: 0, ny: 0 };
 
-function buildConvexHull2D(points: Float32Array): number[] {
-  const sorted = Array.from({ length: points.length / 3 }, (_, index) => index);
-  sorted.sort((a, b) => points[a * 3]! - points[b * 3]! || points[a * 3 + 1]! - points[b * 3 + 1]!);
+/** Scratch arrays reused by `buildConvexHull2D` so body-body SAT produces zero per-frame allocations. */
+const _sorted: number[] = [];
+const _unique: number[] = [];
+const _lower: number[] = [];
+const _upper: number[] = [];
+let _sortPoints: Float32Array = new Float32Array(0);
+const comparePointXY = (a: number, b: number) =>
+  _sortPoints[a * 3]! - _sortPoints[b * 3]! || _sortPoints[a * 3 + 1]! - _sortPoints[b * 3 + 1]!;
 
-  const unique: number[] = [];
-  for (const index of sorted) {
-    const previous = unique.at(-1);
-    if (
-      previous !== undefined &&
-      points[previous * 3] === points[index * 3] &&
-      points[previous * 3 + 1] === points[index * 3 + 1]
-    ) {
-      continue;
+function cross2D(points: Float32Array, origin: number, a: number, b: number) {
+  const ox = points[origin * 3]!;
+  const oy = points[origin * 3 + 1]!;
+  return (points[a * 3]! - ox) * (points[b * 3 + 1]! - oy) - (points[a * 3 + 1]! - oy) * (points[b * 3]! - ox);
+}
+
+function buildConvexHull2D(points: Float32Array, out: number[]): number[] {
+  const count = points.length / 3;
+  _sorted.length = count;
+  for (let i = 0; i < count; i++) _sorted[i] = i;
+  _sortPoints = points;
+  _sorted.sort(comparePointXY);
+
+  _unique.length = 0;
+  for (let i = 0; i < count; i++) {
+    const index = _sorted[i]!;
+    const uLen = _unique.length;
+    if (uLen > 0) {
+      const previous = _unique[uLen - 1]!;
+      if (points[previous * 3] === points[index * 3] && points[previous * 3 + 1] === points[index * 3 + 1]) {
+        continue;
+      }
     }
-    unique.push(index);
+    _unique.push(index);
   }
-  if (unique.length <= 2) return unique;
-
-  const cross = (origin: number, a: number, b: number) => {
-    const ox = points[origin * 3]!;
-    const oy = points[origin * 3 + 1]!;
-    return (points[a * 3]! - ox) * (points[b * 3 + 1]! - oy) - (points[a * 3 + 1]! - oy) * (points[b * 3]! - ox);
-  };
-
-  const lower: number[] = [];
-  for (const index of unique) {
-    while (lower.length >= 2 && cross(lower.at(-2)!, lower.at(-1)!, index) <= 0) lower.pop();
-    lower.push(index);
+  const uLen = _unique.length;
+  out.length = 0;
+  if (uLen <= 2) {
+    for (let i = 0; i < uLen; i++) out.push(_unique[i]!);
+    return out;
   }
 
-  const upper: number[] = [];
-  for (let i = unique.length - 1; i >= 0; i--) {
-    const index = unique[i]!;
-    while (upper.length >= 2 && cross(upper.at(-2)!, upper.at(-1)!, index) <= 0) upper.pop();
-    upper.push(index);
+  _lower.length = 0;
+  for (let i = 0; i < uLen; i++) {
+    const index = _unique[i]!;
+    while (_lower.length >= 2 && cross2D(points, _lower[_lower.length - 2]!, _lower[_lower.length - 1]!, index) <= 0) {
+      _lower.pop();
+    }
+    _lower.push(index);
   }
 
-  lower.pop();
-  upper.pop();
-  return lower.concat(upper);
+  _upper.length = 0;
+  for (let i = uLen - 1; i >= 0; i--) {
+    const index = _unique[i]!;
+    while (_upper.length >= 2 && cross2D(points, _upper[_upper.length - 2]!, _upper[_upper.length - 1]!, index) <= 0) {
+      _upper.pop();
+    }
+    _upper.push(index);
+  }
+
+  for (let i = 0; i < _lower.length - 1; i++) out.push(_lower[i]!);
+  for (let i = 0; i < _upper.length - 1; i++) out.push(_upper[i]!);
+  return out;
 }
 
 /** Narrows `_contact` to the shallowest overlap along `axisHull`'s edge normals; false when one of them
@@ -88,12 +110,15 @@ function testAxes(
   hullB: number[],
   pointsB: Float32Array
 ) {
-  for (let i = 0; i < axisHull.length; i++) {
+  const axisLen = axisHull.length;
+  const lenA = hullA.length;
+  const lenB = hullB.length;
+  for (let i = 0; i < axisLen; i++) {
     const current = axisHull[i]!;
-    const next = axisHull[(i + 1) % axisHull.length]!;
+    const next = axisHull[i + 1 < axisLen ? i + 1 : 0]!;
     const edgeX = axisPoints[next * 3]! - axisPoints[current * 3]!;
     const edgeY = axisPoints[next * 3 + 1]! - axisPoints[current * 3 + 1]!;
-    const axisLength = Math.hypot(edgeX, edgeY);
+    const axisLength = Math.sqrt(edgeX * edgeX + edgeY * edgeY);
     if (axisLength === 0) continue;
 
     let axisX = -edgeY / axisLength;
@@ -103,15 +128,17 @@ function testAxes(
     let minB = Number.POSITIVE_INFINITY;
     let maxB = Number.NEGATIVE_INFINITY;
 
-    for (const index of hullA) {
+    for (let k = 0; k < lenA; k++) {
+      const index = hullA[k]!;
       const projection = pointsA[index * 3]! * axisX + pointsA[index * 3 + 1]! * axisY;
-      minA = Math.min(minA, projection);
-      maxA = Math.max(maxA, projection);
+      if (projection < minA) minA = projection;
+      if (projection > maxA) maxA = projection;
     }
-    for (const index of hullB) {
+    for (let k = 0; k < lenB; k++) {
+      const index = hullB[k]!;
       const projection = pointsB[index * 3]! * axisX + pointsB[index * 3 + 1]! * axisY;
-      minB = Math.min(minB, projection);
-      maxB = Math.max(maxB, projection);
+      if (projection < minB) minB = projection;
+      if (projection > maxB) maxB = projection;
     }
 
     if (maxA <= minB || maxB <= minA) return false;
@@ -282,12 +309,10 @@ export class PhysicsWorld {
       if (minDistance >= 0) continue;
 
       if (this.lockZ) {
-        const xyLength = Math.hypot(nx, ny);
+        const xyLength = Math.sqrt(nx * nx + ny * ny);
         if (xyLength < PLANE_XY_EPSILON) continue;
-        // Depth along the projected normal that restores plane contact:
-        // newDist = minDistance + d · (n · n2d) → d = -minDistance / (n · n2d).
-        const nDotN2d = (nx * nx + ny * ny) / xyLength;
-        const depth = -minDistance / nDotN2d;
+        // Depth along the projected normal that restores plane contact: (n · n2d) = xyLength.
+        const depth = -minDistance / xyLength;
         const n2x = nx / xyLength;
         const n2y = ny / xyLength;
         body.translate(n2x * depth, n2y * depth, 0);
@@ -379,17 +404,26 @@ export class PhysicsWorld {
     }
   }
 
+  private hullPoolA: number[][] = [];
+  private hullPoolB: number[][] = [];
+  private hullBuiltA: boolean[] = [];
+  private hullBuiltB: boolean[] = [];
+
   private resolveBodyPair2D(a: PhysicsBody, b: PhysicsBody) {
-    // Each piece's projected hull is built at most once, and only if its bounds reach the other body.
-    const hullsA: (number[] | undefined)[] = [];
-    const hullsB: (number[] | undefined)[] = [];
+    a.ensureWorldParts();
+    b.ensureWorldParts();
+    // Each piece's projected hull is built at most once per pair, reusing pooled arrays.
+    const lenA = a.worldParts.length;
+    const lenB = b.worldParts.length;
+    for (let i = 0; i < lenA; i++) this.hullBuiltA[i] = false;
+    for (let j = 0; j < lenB; j++) this.hullBuiltB[j] = false;
     let minDepth = 0;
     let nx = 0;
     let ny = 0;
 
-    for (let i = 0; i < a.worldParts.length; i++) {
+    for (let i = 0; i < lenA; i++) {
       const boundsA = a.worldPartBounds[i]!;
-      for (let j = 0; j < b.worldParts.length; j++) {
+      for (let j = 0; j < lenB; j++) {
         const boundsB = b.worldPartBounds[j]!;
         if (
           boundsA.max.x <= boundsB.min.x ||
@@ -401,8 +435,24 @@ export class PhysicsWorld {
         }
         const pointsA = a.worldParts[i]!;
         const pointsB = b.worldParts[j]!;
-        const hullA = (hullsA[i] ??= buildConvexHull2D(pointsA));
-        const hullB = (hullsB[j] ??= buildConvexHull2D(pointsB));
+        let hullA = this.hullPoolA[i];
+        if (!hullA) {
+          hullA = [];
+          this.hullPoolA[i] = hullA;
+        }
+        if (!this.hullBuiltA[i]) {
+          buildConvexHull2D(pointsA, hullA);
+          this.hullBuiltA[i] = true;
+        }
+        let hullB = this.hullPoolB[j];
+        if (!hullB) {
+          hullB = [];
+          this.hullPoolB[j] = hullB;
+        }
+        if (!this.hullBuiltB[j]) {
+          buildConvexHull2D(pointsB, hullB);
+          this.hullBuiltB[j] = true;
+        }
         if (hullA.length < 2 || hullB.length < 2) continue;
         if (overlap2D(hullA, pointsA, hullB, pointsB) && _contact.depth > minDepth) {
           minDepth = _contact.depth;

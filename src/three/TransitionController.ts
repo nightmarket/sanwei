@@ -1,7 +1,6 @@
 import { Mesh, OrthographicCamera, PlaneGeometry, Scene, ShaderMaterial, WebGLRenderTarget } from "three";
 import type { SanweiApp } from "../core/SanweiApp";
 import type { IScene } from "../core/types";
-import { renderToTarget } from "../util/renderer";
 
 /**
  * Renders two scenes into offscreen targets and composites them
@@ -26,6 +25,7 @@ export class TransitionController {
   private fromScene: IScene | null = null;
   private toScene: IScene | null = null;
   private frameCounter = 0;
+  private initialized = false;
 
   progress = 0;
   isActive = false;
@@ -33,6 +33,8 @@ export class TransitionController {
   constructor(private app: SanweiApp) {}
 
   init() {
+    if (this.initialized) return;
+    this.initialized = true;
     const { x: w, y: h } = this.app.uniforms.uScreen.value;
 
     this.rtFrom = new WebGLRenderTarget(w, h);
@@ -73,6 +75,7 @@ export class TransitionController {
 
   /** Begin a transition between two scenes. */
   start(fromScene: IScene, toScene: IScene) {
+    this.resize();
     this.isActive = true;
     this.progress = 0;
     this.fromScene = fromScene;
@@ -96,9 +99,11 @@ export class TransitionController {
     if (scene.post) {
       scene.post.renderToTarget(target);
     } else {
-      renderToTarget(this.app.renderer, target, () => {
-        this.app.render(scene.scene, this.app.cameras.getActiveCamera());
-      });
+      const renderer = this.app.renderer;
+      renderer.setRenderTarget(target);
+      renderer.clear();
+      this.app.render(scene.scene, this.app.cameras.getActiveCamera());
+      renderer.setRenderTarget(null);
     }
 
     this.frameCounter++;
@@ -124,6 +129,7 @@ export class TransitionController {
 
   destroy() {
     this.stop();
+    this.initialized = false;
     this.rtFrom?.dispose();
     this.rtTo?.dispose();
     this.quadGeometry?.dispose();

@@ -8,7 +8,7 @@ import {
   NoToneMapping,
   PCFShadowMap,
   ReinhardToneMapping,
-} from "three";
+} from "three/src/constants.js";
 import { isDebugEnabled, SHADOW_MAP_TYPES, TONE_MAPPING_TYPES } from "./constants";
 import type { DebugContext } from "./debugHelpers";
 import type { AppUniformsShape } from "./globalUniformsAdapter";
@@ -127,23 +127,33 @@ export class RendererManager {
   }
 
   /** Returns false while the canvas parent has no area (e.g. a collapsed panel). */
-  resize(): boolean {
+  resize(observedWidth?: number, observedHeight?: number): boolean {
     if (!this.canvas?.parentElement) return false;
 
-    const width = this.canvas.parentElement.clientWidth;
-    const height = this.canvas.parentElement.clientHeight;
+    const width = observedWidth ?? this.canvas.parentElement.clientWidth;
+    const height = observedHeight ?? this.canvas.parentElement.clientHeight;
     if (width === 0 || height === 0) return false;
 
     const pixelRatio = this.uniforms.uPixelRatio.value;
     const size = this.appliedSize;
-    // `setSize` reallocates the drawing buffers, so an unchanged size skips it.
+    // `setDrawingBufferSize` reallocates the drawing buffers, so an unchanged size skips it.
     if (size.width === width && size.height === height && size.pixelRatio === pixelRatio) return true;
+    const cssChanged = size.width !== width || size.height !== height;
     size.width = width;
     size.height = height;
     size.pixelRatio = pixelRatio;
-    this.renderer.setPixelRatio(pixelRatio);
-    this.renderer.setSize(width, height);
-    this.uniforms.uScreen.value.set(width * pixelRatio, height * pixelRatio);
+    // Single drawing-buffer allocation instead of `setPixelRatio` + `setSize` reallocating twice.
+    if (typeof this.renderer.setDrawingBufferSize === "function") {
+      this.renderer.setDrawingBufferSize(width, height, pixelRatio);
+    } else {
+      this.renderer.setPixelRatio(pixelRatio);
+      this.renderer.setSize(width, height, false);
+    }
+    if (cssChanged) {
+      this.canvas.style.width = `${width}px`;
+      this.canvas.style.height = `${height}px`;
+    }
+    this.uniforms.uScreen.value.set(Math.floor(width * pixelRatio), Math.floor(height * pixelRatio));
     return true;
   }
 

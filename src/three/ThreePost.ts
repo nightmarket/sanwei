@@ -140,6 +140,7 @@ export class Post implements IPost {
   resize() {
     const { x, y } = this.app.uniforms.uScreen.value;
     const pixelRatio = this.app.uniforms.uPixelRatio.value;
+    this.composer.setPixelRatio(pixelRatio);
     this.composer.setSize(x / pixelRatio, y / pixelRatio);
 
     for (const pass of Object.values(this.passes)) {
@@ -155,9 +156,8 @@ export class Post implements IPost {
   renderToTarget(target: WebGLRenderTarget) {
     const activeCamera = this.app.cameras.getActiveCamera();
 
-    this.passes[PassType.RENDER].scene = this.sceneClass.scene;
-
     if (this.enabled) {
+      this.passes[PassType.RENDER].scene = this.sceneClass.scene;
       this.passes[PassType.RENDER].camera = activeCamera;
       this.updatePassUniforms();
 
@@ -190,9 +190,8 @@ export class Post implements IPost {
   update() {
     const activeCamera = this.app.cameras.getActiveCamera();
 
-    this.passes[PassType.RENDER].scene = this.sceneClass.scene;
-
     if (this.enabled) {
+      this.passes[PassType.RENDER].scene = this.sceneClass.scene;
       this.passes[PassType.RENDER].camera = activeCamera;
       this.updatePassUniforms();
       this.composer.render(this.app.frame.delta);

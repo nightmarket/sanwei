@@ -21,11 +21,34 @@ const _center = new Vector3();
 const _offset = new Vector3();
 
 /** Rotates, scales, and places `local` into `world` (xyz triplets) as `object` does, and bounds them in
- * `box`. Same math as `Vector3.applyQuaternion`, expanded. */
+ * `box`. Precomputes the 3×3 rotation×scale matrix once outside the loop (9 muls + 9 adds per vertex). */
 function transformPoints(local: Float32Array, world: Float32Array, object: Object3D, box: Box3) {
   const { x: qx, y: qy, z: qz, w: qw } = object.quaternion;
   const { x: px, y: py, z: pz } = object.position;
   const { x: sx, y: sy, z: sz } = object.scale;
+
+  const x2 = qx + qx;
+  const y2 = qy + qy;
+  const z2 = qz + qz;
+  const xx = qx * x2;
+  const xy = qx * y2;
+  const xz = qx * z2;
+  const yy = qy * y2;
+  const yz = qy * z2;
+  const zz = qz * z2;
+  const wx = qw * x2;
+  const wy = qw * y2;
+  const wz = qw * z2;
+
+  const m00 = (1 - (yy + zz)) * sx;
+  const m01 = (xy - wz) * sy;
+  const m02 = (xz + wy) * sz;
+  const m10 = (xy + wz) * sx;
+  const m11 = (1 - (xx + zz)) * sy;
+  const m12 = (yz - wx) * sz;
+  const m20 = (xz - wy) * sx;
+  const m21 = (yz + wx) * sy;
+  const m22 = (1 - (xx + yy)) * sz;
 
   let minX = Number.POSITIVE_INFINITY;
   let minY = Number.POSITIVE_INFINITY;
@@ -35,27 +58,23 @@ function transformPoints(local: Float32Array, world: Float32Array, object: Objec
   let maxZ = Number.NEGATIVE_INFINITY;
 
   for (let i = 0; i < local.length; i += 3) {
-    const vx = local[i]! * sx;
-    const vy = local[i + 1]! * sy;
-    const vz = local[i + 2]! * sz;
+    const lx = local[i]!;
+    const ly = local[i + 1]!;
+    const lz = local[i + 2]!;
+    const vx = m00 * lx + m01 * ly + m02 * lz + px;
+    const vy = m10 * lx + m11 * ly + m12 * lz + py;
+    const vz = m20 * lx + m21 * ly + m22 * lz + pz;
 
-    const tx = 2 * (qy * vz - qz * vy);
-    const ty = 2 * (qz * vx - qx * vz);
-    const tz = 2 * (qx * vy - qy * vx);
-    const wx = vx + qw * tx + qy * tz - qz * ty + px;
-    const wy = vy + qw * ty + qz * tx - qx * tz + py;
-    const wz = vz + qw * tz + qx * ty - qy * tx + pz;
+    world[i] = vx;
+    world[i + 1] = vy;
+    world[i + 2] = vz;
 
-    world[i] = wx;
-    world[i + 1] = wy;
-    world[i + 2] = wz;
-
-    if (wx < minX) minX = wx;
-    if (wx > maxX) maxX = wx;
-    if (wy < minY) minY = wy;
-    if (wy > maxY) maxY = wy;
-    if (wz < minZ) minZ = wz;
-    if (wz > maxZ) maxZ = wz;
+    if (vx < minX) minX = vx;
+    if (vx > maxX) maxX = vx;
+    if (vy < minY) minY = vy;
+    if (vy > maxY) maxY = vy;
+    if (vz < minZ) minZ = vz;
+    if (vz > maxZ) maxZ = vz;
   }
 
   box.min.set(minX, minY, minZ);
@@ -121,10 +140,11 @@ export class PhysicsBody {
   worldPoints: Float32Array = new Float32Array(0);
   /** Convex pieces body-body contacts test, in body-local space: the given `parts`, or the hull. */
   localParts: Float32Array[] = [];
-  /** The pieces in world space and their bounds, valid after `updateWorldAABB()`. */
+  /** The pieces in world space and their bounds, refreshed lazily via `ensureWorldParts()` on pair overlap. */
   worldParts: Float32Array[] = [];
   worldPartBounds: Box3[] = [];
   private readonly parts: Float32Array[] | null;
+  private partsDirty = true;
 
   constructor({ object, velocity, angularVelocity, restitution = 1, parts }: PhysicsBodyOptions) {
     this.object = object;
@@ -198,14 +218,21 @@ export class PhysicsBody {
     object.updateMatrixWorld(true);
   }
 
-  /** Rotate the vertex set (and any convex pieces) into world space and take its exact AABB. */
+  /** Rotate the convex-hull vertex set into world space and take its exact AABB; concave `parts` defer
+   * their world transform until two bodies' AABBs actually overlap (`ensureWorldParts()`). */
   updateWorldAABB() {
     if (this.localPoints.length === 0) {
       this.updateWorldAABBFromExtents();
       return;
     }
     transformPoints(this.localPoints, this.worldPoints, this.object, this.worldAABB);
-    if (!this.parts) return;
+    this.partsDirty = this.parts !== null;
+  }
+
+  /** Refreshes `worldParts` and `worldPartBounds` once per step on demand when a body-body AABB overlaps. */
+  ensureWorldParts() {
+    if (!this.partsDirty || !this.parts) return;
+    this.partsDirty = false;
     for (let i = 0; i < this.parts.length; i++) {
       transformPoints(this.parts[i]!, this.worldParts[i]!, this.object, this.worldPartBounds[i]!);
     }
@@ -249,7 +276,7 @@ export class PhysicsBody {
     this.worldAABB.max.y += dy;
     this.worldAABB.max.z += dz;
     shiftPoints(this.worldPoints, dx, dy, dz);
-    if (!this.parts) return;
+    if (!this.parts || this.partsDirty) return;
     _offset.set(dx, dy, dz);
     for (let i = 0; i < this.parts.length; i++) {
       shiftPoints(this.worldParts[i]!, dx, dy, dz);

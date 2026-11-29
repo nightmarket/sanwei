@@ -1,8 +1,12 @@
-import normalizeWheel from "normalize-wheel-es";
-import { MathUtils, Vector2 } from "three";
-import { events, getPos } from "../util/responsive";
+import { lerp } from "three/src/math/MathUtils.js";
+import { Vector2 } from "three/src/math/Vector2.js";
+import { events } from "../util/responsive";
 import { NO_RAYCAST_CLASS } from "./constants";
 import { type FrameState, TUNED_FPS } from "./RAF";
+
+/** Line / page pixel scales matching standard browser wheel normalization without per-event object allocs. */
+const WHEEL_LINE_PX = 40;
+const WHEEL_PAGE_PX = 800;
 
 // Click/tap classification follows common UI slop: short release plus little pointer travel.
 const CLICK_MAX_DURATION_MS = 500;
@@ -55,55 +59,86 @@ export interface MouseScrollState {
 
 const isTouchEvent = (e: MouseEvent | TouchEvent) => "changedTouches" in e;
 
+let lastUiTarget: EventTarget | null = null;
+let lastUiResult = false;
 /** True when the event originated inside an element flagged with `NO_RAYCAST_CLASS` — UI panels
  * mark themselves with this class so input-driven scene behaviors (raycast, scroll, drag) don't
- * fire while interacting with overlay UI. */
-const isOverUi = (e: Event) => e.target instanceof Element && !!e.target.closest(NO_RAYCAST_SELECTOR);
+ * fire while interacting with overlay UI. Caches the most recent target to skip repeated `.closest()`
+ * ancestor walks during high-frequency pointer/touch moves. */
+const isOverUi = (e: Event) => {
+  const { target } = e;
+  if (target === lastUiTarget) return lastUiResult;
+  lastUiTarget = target;
+  lastUiResult = target instanceof Element && target.closest(NO_RAYCAST_SELECTOR) !== null;
+  return lastUiResult;
+};
 
 const clickMoveThreshold = (e: MouseEvent | TouchEvent) =>
   isTouchEvent(e) ? TOUCH_CLICK_MOVE_THRESHOLD_PX : MOUSE_CLICK_MOVE_THRESHOLD_PX;
 
-type TouchSample = { time: number; x: number; y: number };
-
-/** A drag's recent scroll targets at their moves' timestamps, oldest first. */
+/** Fixed-capacity ring buffer of a drag's recent scroll targets at their moves' timestamps, oldest first.
+ * Zero heap allocations per push/read. */
 class DragTrail {
-  private samples: TouchSample[] = [];
+  private times = new Float64Array(DRAG_TRAIL_LENGTH);
+  private xs = new Float64Array(DRAG_TRAIL_LENGTH);
+  private ys = new Float64Array(DRAG_TRAIL_LENGTH);
+  private head = 0;
+  private length = 0;
 
   clear() {
-    this.samples.length = 0;
+    this.head = 0;
+    this.length = 0;
   }
 
   push(time: number, { x, y }: Vector2) {
-    const last = this.samples.at(-1);
-    // WebKit stamps events in whole ms, so moves can share a stamp: the later one wins.
-    if (last && time <= last.time) {
-      last.x = x;
-      last.y = y;
-      return;
+    if (this.length > 0) {
+      const lastIdx = (this.head + this.length - 1) % DRAG_TRAIL_LENGTH;
+      // WebKit stamps events in whole ms, so moves can share a stamp: the later one wins.
+      if (time <= this.times[lastIdx]!) {
+        this.xs[lastIdx] = x;
+        this.ys[lastIdx] = y;
+        return;
+      }
     }
-    this.samples.push({ time, x, y });
-    if (this.samples.length > DRAG_TRAIL_LENGTH) this.samples.shift();
+    let idx: number;
+    if (this.length < DRAG_TRAIL_LENGTH) {
+      idx = (this.head + this.length) % DRAG_TRAIL_LENGTH;
+      this.length++;
+    } else {
+      idx = this.head;
+      this.head = (this.head + 1) % DRAG_TRAIL_LENGTH;
+    }
+    this.times[idx] = time;
+    this.xs[idx] = x;
+    this.ys[idx] = y;
   }
 
   /** The target at `time`, between the moves around it; past the newest, carried on along the last move
    * for up to half its length, so a move that lands late doesn't stall the scroll for a frame. */
   read(time: number, out: Vector2) {
-    let previous: TouchSample | undefined;
-    let older: TouchSample | undefined;
-    for (const sample of this.samples) {
-      if (sample.time > time) {
-        if (!older) return out.set(sample.x, sample.y);
-        const t = (time - older.time) / (sample.time - older.time);
-        return out.set(MathUtils.lerp(older.x, sample.x, t), MathUtils.lerp(older.y, sample.y, t));
+    const len = this.length;
+    if (len === 0) return out;
+    let prevIdx = -1;
+    let olderIdx = -1;
+    for (let i = 0; i < len; i++) {
+      const idx = (this.head + i) % DRAG_TRAIL_LENGTH;
+      const sampleTime = this.times[idx]!;
+      if (sampleTime > time) {
+        if (olderIdx === -1) return out.set(this.xs[idx]!, this.ys[idx]!);
+        const olderTime = this.times[olderIdx]!;
+        const t = (time - olderTime) / (sampleTime - olderTime);
+        return out.set(lerp(this.xs[olderIdx]!, this.xs[idx]!, t), lerp(this.ys[olderIdx]!, this.ys[idx]!, t));
       }
-      previous = older;
-      older = sample;
+      prevIdx = olderIdx;
+      olderIdx = idx;
     }
-    if (!older) return out;
-    if (!previous) return out.set(older.x, older.y);
-    const span = older.time - previous.time;
-    const t = Math.min(time - older.time, span / 2) / span;
-    return out.set(older.x + (older.x - previous.x) * t, older.y + (older.y - previous.y) * t);
+    if (prevIdx === -1) return out.set(this.xs[olderIdx]!, this.ys[olderIdx]!);
+    const olderTime = this.times[olderIdx]!;
+    const span = olderTime - this.times[prevIdx]!;
+    const t = Math.min(time - olderTime, span / 2) / span;
+    const ox = this.xs[olderIdx]!;
+    const oy = this.ys[olderIdx]!;
+    return out.set(ox + (ox - this.xs[prevIdx]!) * t, oy + (oy - this.ys[prevIdx]!) * t);
   }
 }
 
@@ -166,6 +201,44 @@ class MouseClass {
   private isScrollLocked = false;
   private dragLongPressTimeout: number | null = null;
   private handledWheelEvents = new WeakSet<WheelEvent>();
+  private initialized = false;
+  private viewportWidth = 1;
+  private viewportHeight = 1;
+  private activeTouchId: number | null = null;
+  private pointerPxX = 0;
+  private pointerPxY = 0;
+
+  private syncViewport = () => {
+    this.viewportWidth = window.innerWidth || 1;
+    this.viewportHeight = window.innerHeight || 1;
+  };
+
+  /** Writes event client coordinates into `pointerPxX`/`pointerPxY` without allocating; returns false when
+   * a secondary finger moves/lifts during an active touch drag. */
+  private readPointerPx(e: MouseEvent | TouchEvent): boolean {
+    if ("changedTouches" in e) {
+      const touches = e.changedTouches;
+      if (this.activeTouchId !== null) {
+        for (let i = 0; i < touches.length; i++) {
+          const touch = touches[i]!;
+          if (touch.identifier === this.activeTouchId) {
+            this.pointerPxX = touch.clientX;
+            this.pointerPxY = touch.clientY;
+            return true;
+          }
+        }
+        return false;
+      }
+      const first = touches[0];
+      if (!first) return false;
+      this.pointerPxX = first.clientX;
+      this.pointerPxY = first.clientY;
+      return true;
+    }
+    this.pointerPxX = e.clientX;
+    this.pointerPxY = e.clientY;
+    return true;
+  }
 
   private clearLongPressTimeout = () => {
     if (this.dragLongPressTimeout === null) return;
@@ -187,28 +260,29 @@ class MouseClass {
     this.dragTrail.push(now, this.scroll.target);
   };
 
-  private updatePosition = (e: MouseEvent | TouchEvent, now: number) => {
+  private updatePosition = (e: MouseEvent | TouchEvent, now: number): boolean => {
+    if (!this.readPointerPx(e)) return false;
     this.blockedByUI = isOverUi(e);
     this.lastTime ??= now;
 
-    const pointer = getPos(e);
-    this.position.set((pointer.x / window.innerWidth) * 2 - 1, -(pointer.y / window.innerHeight) * 2 + 1);
+    const vw = this.viewportWidth || window.innerWidth || 1;
+    const vh = this.viewportHeight || window.innerHeight || 1;
+    this.position.set((this.pointerPxX / vw) * 2 - 1, -(this.pointerPxY / vh) * 2 + 1);
     this.hasMoved = true;
 
     const delta = Math.max(now - this.lastTime, 1);
     this.velocity.set((this.position.x - this.lastPosition.x) / delta, (this.position.y - this.lastPosition.y) / delta);
     this.lastTime = now;
     this.lastPosition.copy(this.position);
-
-    return pointer;
+    return true;
   };
 
   private updateDragTarget = (now: number) => {
     // One NDC unit spans half the viewport on each axis.
-    const targetX =
-      this.scroll.dragStart.x - (this.position.x - this.drag.start.x) * (window.innerWidth / 2) * this.scrollPerPx.x;
-    const targetY =
-      this.scroll.dragStart.y + (this.position.y - this.drag.start.y) * (window.innerHeight / 2) * this.scrollPerPx.y;
+    const vw = this.viewportWidth || window.innerWidth || 1;
+    const vh = this.viewportHeight || window.innerHeight || 1;
+    const targetX = this.scroll.dragStart.x - (this.position.x - this.drag.start.x) * (vw / 2) * this.scrollPerPx.x;
+    const targetY = this.scroll.dragStart.y + (this.position.y - this.drag.start.y) * (vh / 2) * this.scrollPerPx.y;
 
     this.scroll.target.set(targetX, targetY);
     this.dragTrail.push(now, this.scroll.target);
@@ -229,13 +303,13 @@ class MouseClass {
   // moves doesn't skew the drag velocity.
   private handleMousemove = (e: MouseEvent | TouchEvent) => {
     const now = e.timeStamp;
-    const { x, y } = this.updatePosition(e, now);
+    if (!this.updatePosition(e, now)) return;
 
     if (!this.drag.active || this.isScrollLocked || this.scroller) return;
 
     const threshold = clickMoveThreshold(e);
-    const clickDeltaX = x - this.dragStartPx.x;
-    const clickDeltaY = y - this.dragStartPx.y;
+    const clickDeltaX = this.pointerPxX - this.dragStartPx.x;
+    const clickDeltaY = this.pointerPxY - this.dragStartPx.y;
 
     if (!this.drag.isDragging && clickDeltaX * clickDeltaX + clickDeltaY * clickDeltaY > threshold * threshold) {
       this.startDrag(now);
@@ -247,10 +321,16 @@ class MouseClass {
   };
 
   private handleMousedown = (e: MouseEvent | TouchEvent) => {
+    if ("changedTouches" in e && this.activeTouchId !== null) return;
     this.clearLongPressTimeout();
     if (isOverUi(e)) return;
+    if ("changedTouches" in e) {
+      const first = e.changedTouches[0];
+      if (!first) return;
+      this.activeTouchId = first.identifier;
+    }
     const now = e.timeStamp;
-    const { x, y } = this.updatePosition(e, now);
+    if (!this.updatePosition(e, now)) return;
     this.lastUpWasClick = false;
     if (this.isScrollLocked) return;
     this.drag.touch = isTouchEvent(e);
@@ -259,7 +339,7 @@ class MouseClass {
     this.drag.isDragging = false;
     this.drag.startTime = now;
     this.drag.start.copy(this.position);
-    this.dragStartPx.set(x, y);
+    this.dragStartPx.set(this.pointerPxX, this.pointerPxY);
     this.scroll.dragStart.copy(this.scroll.target);
     this.drag.momentumVelocity.set(0, 0);
     this.wheelVelocity.set(0, 0);
@@ -275,12 +355,13 @@ class MouseClass {
     }
 
     const now = e.timeStamp;
-    const { x, y } = this.updatePosition(e, now);
+    if (!this.updatePosition(e, now)) return;
+    this.activeTouchId = null;
     this.clearLongPressTimeout();
 
     const threshold = clickMoveThreshold(e);
-    const deltaX = x - this.dragStartPx.x;
-    const deltaY = y - this.dragStartPx.y;
+    const deltaX = this.pointerPxX - this.dragStartPx.x;
+    const deltaY = this.pointerPxY - this.dragStartPx.y;
     const movedBeyondClick = deltaX * deltaX + deltaY * deltaY > threshold * threshold;
     const heldTooLong = now - this.drag.startTime > CLICK_MAX_DURATION_MS;
     this.lastUpWasClick = !this.drag.isDragging && !movedBeyondClick && !heldTooLong && !this.stoppedFling;
@@ -302,6 +383,7 @@ class MouseClass {
    * or scrolling was locked. */
   private cancelDrag = () => {
     this.clearLongPressTimeout();
+    this.activeTouchId = null;
     this.lastUpWasClick = false;
     this.drag.active = false;
     this.drag.isDragging = false;
@@ -318,7 +400,14 @@ class MouseClass {
     if (this.handledWheelEvents.has(e) || this.isScrollLocked) return true;
     this.handledWheelEvents.add(e);
 
-    const { pixelX, pixelY } = normalizeWheel(e);
+    const modeScale =
+      e.deltaMode === WheelEvent.DOM_DELTA_LINE
+        ? WHEEL_LINE_PX
+        : e.deltaMode === WheelEvent.DOM_DELTA_PAGE
+          ? WHEEL_PAGE_PX
+          : 1;
+    const pixelX = e.deltaX * modeScale;
+    const pixelY = e.deltaY * modeScale;
     this.drag.momentumVelocity.set(0, 0);
     const notch =
       e.deltaMode !== WheelEvent.DOM_DELTA_PIXEL || Math.max(Math.abs(pixelX), Math.abs(pixelY)) >= WHEEL_NOTCH_PX;
@@ -335,6 +424,10 @@ class MouseClass {
   };
 
   init = () => {
+    if (this.initialized) return;
+    this.initialized = true;
+    this.syncViewport();
+    window.addEventListener("resize", this.syncViewport, { passive: true });
     // Nothing here calls `preventDefault`, so the browser never has to wait on these to scroll.
     window.addEventListener(events.move, this.handleMousemove as EventListener, { passive: true });
     window.addEventListener(events.down, this.handleMousedown as EventListener, { passive: true });

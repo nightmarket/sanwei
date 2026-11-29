@@ -13,7 +13,6 @@ import {
 } from "three/webgpu";
 import type { SanweiApp } from "../core/SanweiApp";
 import type { IScene } from "../core/types";
-import { renderToTarget } from "../util/renderer";
 
 const createTarget = (width: number, height: number) => {
   const target = new RenderTarget(width, height, {
@@ -50,6 +49,7 @@ export class TransitionController {
   private fromScene: IScene | null = null;
   private toScene: IScene | null = null;
   private frameCounter = 0;
+  private initialized = false;
 
   get progress() {
     return this.progressUniform.value;
@@ -64,6 +64,8 @@ export class TransitionController {
   constructor(private app: SanweiApp) {}
 
   init() {
+    if (this.initialized) return;
+    this.initialized = true;
     const { x: w, y: h } = this.app.uniforms.uScreen.value;
     this.rtFrom = createTarget(w, h);
     this.rtTo = createTarget(w, h);
@@ -85,6 +87,7 @@ export class TransitionController {
 
   /** Begin a transition between two scenes. */
   start(fromScene: IScene, toScene: IScene) {
+    this.resize();
     this.isActive = true;
     this.progress = 0;
     this.fromScene = fromScene;
@@ -105,11 +108,12 @@ export class TransitionController {
     const renderer = this.app.renderer;
 
     // Ping-pong: alternate between rendering scenes each frame
-    if (this.frameCounter % 2 === 0) {
-      renderToTarget(renderer, this.rtFrom, () => fromScene.render());
-    } else {
-      renderToTarget(renderer, this.rtTo, () => toScene.render());
-    }
+    const target = this.frameCounter % 2 === 0 ? this.rtFrom : this.rtTo;
+    const scene = this.frameCounter % 2 === 0 ? fromScene : toScene;
+    renderer.setRenderTarget(target);
+    renderer.clear();
+    scene.render();
+    renderer.setRenderTarget(null);
 
     this.frameCounter++;
 
@@ -133,6 +137,7 @@ export class TransitionController {
 
   destroy() {
     this.stop();
+    this.initialized = false;
     this.rtFrom?.dispose();
     this.rtTo?.dispose();
     this.quadGeometry?.dispose();
